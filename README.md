@@ -5,7 +5,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%207%20%2F%2010%20%2F%2011-0078D6)](https://github.com/Flacozyabra/DICOM_TPS_Harmonizer/releases)
 [![License](https://img.shields.io/github/license/Flacozyabra/DICOM_TPS_Harmonizer?color=64748B)](LICENSE)
 
-[Русский](#русский) | [English](#english)
+[Русский](#русский) | [English](#english) | [GitHub Repository](https://github.com/Flacozyabra/DICOM_TPS_Harmonizer)
 
 ---
 
