@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import pydicom
@@ -85,6 +86,74 @@ _TAG_ECHO_NUMBERS = (0x0018, 0x0086)
 _TAG_DIMENSION_INDEX_VALUES = (0x0020, 0x9157)
 _TAG_DIMENSION_INDEX_POINTER = (0x0020, 0x9165)
 _TAG_DIFFUSION_B_VALUE = (0x0018, 0x9087)
+_TAG_BODY_PART_EXAMINED = Tag(0x0018, 0x0015)
+
+# Official DICOM PS3.16 Annex L (Table L-1) human BodyPartExamined defined terms plus legacy ARM/LEG.
+VALID_BODY_PART_EXAMINED = frozenset({
+    "3RDVENTRICLE", "4THVENTRICLE", "ABDOMEN", "ABDOMENPELVIS", "ABDOMINALAORTA", "ACA", "ACJOINT",
+    "ADRENAL", "AMNIOTICFLUID", "ANKLE", "ANTCARDIACV", "ANTCOMMA", "ANTECUBITALV", "ANTSPINALA",
+    "ANTTIBIALA", "ANUS", "ANUSRECTUMSIGMD", "AORTA", "AORTICARCH", "APPENDIX", "ARM", "ARTERY",
+    "ASCAORTA", "ASCENDINGCOLON", "AXILLA", "AXILLARYA", "AXILLARYV", "AZYGOSVEIN", "BACK",
+    "BASILARA", "BILEDUCT", "BILIARYTRACT", "BLADDER", "BLADDERURETHRA", "BRACHIALA", "BRACHIALV",
+    "BRAIN", "BREAST", "BRONCHUS", "BULB", "BUTTOCK", "CALCANEUS", "CALF", "CARDIOVASCSYS",
+    "CAROTID", "CARPUS", "CCA", "CELIACA", "CEPHALICV", "CEREBELLUM", "CEREBHEMISPHERE",
+    "CEREBRALA", "CERVIX", "CFA", "CFV", "CHEEK", "CHEST", "CHESTABDOMEN", "CHESTABDPELVIS",
+    "CHOROIDPLEXUS", "CIRCLEOFWILLIS", "CLAVICLE", "COCCYX", "COLON", "COMILIACA", "COMILIACV",
+    "COMMONBILEDUCT", "CORNEA", "CORONARYARTERY", "CORONARYSINUS", "CSPINE", "CTSPINE", "CULDESAC",
+    "DESCAORTA", "DESCENDINGCOLON", "DUODENUM", "EAC", "EAR", "ECA", "ELBOW", "ENDOARTERIAL",
+    "ENDOCARDIAC", "ENDOESOPHAGEAL", "ENDOMETRIUM", "ENDONASAL", "ENDONASOPHARYNYX", "ENDORECTAL",
+    "ENDORENAL", "ENDOURETERIC", "ENDOURETHRAL", "ENDOVAGINAL", "ENDOVASCULAR", "ENDOVENOUS",
+    "ENDOVESICAL", "EPIDIDYMIS", "EPIGASTRIC", "ESOPHAGUS", "EXTILIACA", "EXTILIACV", "EXTJUGV",
+    "EXTREMITY", "EYE", "EYELID", "FACE", "FACIALA", "FEMORALA", "FEMORALV", "FEMUR", "FETALARM",
+    "FETALDIGIT", "FETALHEART", "FETALLEG", "FETALPOLE", "FIBULA", "FINGER", "FLANK", "FONTANEL",
+    "FOOT", "FOREARM", "GALLBLADDER", "GASTRICV", "GENICULARA", "GESTSAC", "GLUTEAL", "GSV",
+    "HAND", "HEAD", "HEADNECK", "HEART", "HEPATICA", "HEPATICV", "HIP", "HUMERUS", "HYPOGASTRIC",
+    "HYPOPHARYNX", "IAC", "ICA", "ILEUM", "ILIACA", "ILIACV", "ILIUM", "INFMESA", "INFVENACAVA",
+    "INGUINAL", "INNOMINATEA", "INNOMINATEV", "INTILIACA", "INTJUGULARV", "INTMAMMARYA",
+    "INTRACRANIAL", "JAW", "JEJUNUM", "JOINT", "KIDNEY", "KNEE", "LACRIMALA", "LARGEINTESTINE",
+    "LARYNX", "LATRIUM", "LATVENTRICLE", "LEG", "LFEMORALA", "LHEPATICV", "LHYPOCHONDRIAC",
+    "LINGUALA", "LINGUINAL", "LIVER", "LLQ", "LLUMBAR", "LOWERLEG", "LOWERLIMB", "LOWERTRUNK",
+    "LPORTALV", "LPULMONARYA", "LSPINE", "LSSPINE", "LSUPPULMONARYV", "LUMBAR", "LUMBARA", "LUMEN",
+    "LUNG", "LUQ", "LVENTRICLE", "MANDIBLE", "MASTOID", "MAXILLA", "MCA", "MEDIASTINUM",
+    "MESENTRICA", "MESENTRICV", "MIDHEPATICV", "MORISONSPOUCH", "MOUTH", "NASOPHARYNX", "NECK",
+    "NECKCHEST", "NECKCHESTABDOMEN", "NECKCHESTABDPELV", "NOSE", "OCCIPTALV", "OCCPITALA",
+    "OPHTHALMICA", "OPTICCANAL", "ORBIT", "OVARY", "PANCBILEDUCT", "PANCREAS", "PANCREATICDUCT",
+    "PARASTERNAL", "PARATHYROID", "PAROTID", "PATELLA", "PCA", "PELVIS", "PELVISLOWEXTREMT",
+    "PENILEA", "PENIS", "PERINEUM", "PERONEALA", "PHANTOM", "PHARYNX", "PHARYNXLARYNX",
+    "PLACENTA", "POPLITEALA", "POPLITEALFOSSA", "POPLITEALV", "PORTALV", "POSCOMMA", "POSTIBIALA",
+    "PROFFEMA", "PROFFEMV", "PROSTATE", "PULMONARYA", "PULMONARYV", "RADIALA", "RADIUS",
+    "RADIUSULNA", "RATRIUM", "RECTUM", "RENALA", "RENALV", "RETROPERITONEUM", "RFEMORALA",
+    "RHEPATICV", "RHYPOCHONDRIAC", "RIB", "RINGUINAL", "RLQ", "RLUMBAR", "RPORTALV",
+    "RPULMONARYA", "RSUPPULMONARYV", "RUQ", "RVENTRICLE", "SAPHENOUSV", "SCALP", "SCAPULA",
+    "SCJOINT", "SCLERA", "SCROTUM", "SELLA", "SEMVESICLE", "SESAMOID", "SFA", "SFJ", "SFV",
+    "SHOULDER", "SIGMOID", "SIJOINT", "SKULL", "SMA", "SMALLINTESTINE", "SPINALCORD", "SPINE",
+    "SPLEEN", "SPLENICA", "SPLENICV", "SSPINE", "STERNUM", "STOMACH", "SUBCLAVIANA",
+    "SUBCLAVIANV", "SUBCOSTAL", "SUBMANDIBULAR", "SUPRACLAVICULAR", "SUPRAPUBIC", "SUPTHYROIDA",
+    "SVC", "TESTIS", "THALAMUS", "THIGH", "THORACICAORTA", "THORAX", "THUMB", "THYMUS", "THYROID",
+    "TIBIA", "TIBIAFIBULA", "TLSPINE", "TMJ", "TOE", "TONGUE", "TRACHEA", "TRACHEABRONCHUS",
+    "TRANSVERSECOLON", "TRUNK", "TSPINE", "ULNA", "ULNARA", "UMBILICAL", "UMBILICALA",
+    "UMBILICALV", "UPPERARM", "UPPERLIMB", "UPPERTRUNK", "UPRURINARYTRACT", "URETER", "URETHRA",
+    "UTERUS", "VAGINA", "VEIN", "VERTEBRALA", "VULVA", "WHOLEBODY", "WRIST", "ZYGOMA",
+})
+
+
+def _sanitize_body_part_examined(dataset: Dataset) -> None:
+    """Normalize valid BodyPartExamined (0018,0015) CS values or strip non-conforming Type 3 values."""
+    if _TAG_BODY_PART_EXAMINED not in dataset:
+        return
+
+    raw_val = dataset[_TAG_BODY_PART_EXAMINED].value
+    if isinstance(raw_val, Sequence) and not isinstance(raw_val, (str, bytes)):
+        raw_val = raw_val[0] if raw_val else ""
+    if isinstance(raw_val, bytes):
+        raw_val = raw_val.decode("ascii", errors="ignore")
+
+    text = str(raw_val).strip() if raw_val is not None else ""
+    normalized = re.sub(r"[\s\-_]+", "", text.upper())
+    if normalized in VALID_BODY_PART_EXAMINED:
+        dataset.BodyPartExamined = normalized
+    else:
+        del dataset[_TAG_BODY_PART_EXAMINED]
 
 # Allowlist of DimensionIndexPointer tags that legitimately distinguish separate 3D series.
 # Spatial, instance, timestamp, and gradient-direction indices must NOT split a 3D volume.
@@ -445,6 +514,7 @@ def clean_and_build_dataset(
         for element in src_ds:
             if element.tag not in excluded_tags and not element.is_private and element.keyword:
                 new_ds[element.tag] = element
+        _sanitize_body_part_examined(new_ds)
     else:
         # Копируем всё, кроме структурных тегов мультифрейма, Enhanced-контейнера и пикселей
         for element in src_ds:
@@ -561,6 +631,7 @@ def clean_and_build_dataset_inplace(
             element = src_ds[tag]
             if tag in excluded_tags or tag.is_private or not element.keyword:
                 del src_ds[tag]
+        _sanitize_body_part_examined(src_ds)
     else:
         for tag in list(src_ds.keys()):
             if tag in excluded_tags:

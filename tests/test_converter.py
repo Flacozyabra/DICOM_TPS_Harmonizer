@@ -408,6 +408,60 @@ class ConverterTests(unittest.TestCase):
             self.assertTrue(getattr(recovered, "is_restored", False))
             np.testing.assert_array_equal(recovered.pixel_array, pixels[0])
 
+    def test_body_part_examined_sanitized_in_both_builders(self):
+        frame_spec = [{"position": (0.0, 0.0, 0.0), "orientation": (1.0, 0.0, 0.0, 0.0, 1.0, 0.0)}]
+
+        # Non-conforming values like "Other" are stripped when clean_tags=True
+        for bad_val in ("Other", "unknown", "", "C-Spine Custom", "Область"):
+            src_ds, px = build_enhanced_mr_dataset(frame_spec)
+            src_ds.BodyPartExamined = bad_val
+            built = clean_and_build_dataset(
+                src_ds, px[0], 1, generate_uid(), generate_uid(), CLASSIC_MR_SOP_CLASS, generate_uid(), _default_config()
+            )
+            self.assertNotIn((0x0018, 0x0015), built)
+
+            src_single, _ = build_enhanced_mr_dataset(frame_spec)
+            src_single.NumberOfFrames = 1
+            src_single.BodyPartExamined = bad_val
+            inplace = clean_and_build_dataset_inplace(
+                src_single, 1, generate_uid(), generate_uid(), CLASSIC_MR_SOP_CLASS, generate_uid(), _default_config()
+            )
+            self.assertNotIn((0x0018, 0x0015), inplace)
+
+        # Valid DICOM terms with casing/whitespace/hyphen variants normalize to canonical CS uppercase
+        for raw_val, expected in (("Pelvis", "PELVIS"), (" chest ", "CHEST"), ("C-Spine", "CSPINE"), ("Whole Body", "WHOLEBODY"), ("ARM", "ARM")):
+            src_ds, px = build_enhanced_mr_dataset(frame_spec)
+            src_ds.BodyPartExamined = raw_val
+            built = clean_and_build_dataset(
+                src_ds, px[0], 1, generate_uid(), generate_uid(), CLASSIC_MR_SOP_CLASS, generate_uid(), _default_config()
+            )
+            self.assertEqual(built.BodyPartExamined, expected)
+
+            src_single, _ = build_enhanced_mr_dataset(frame_spec)
+            src_single.NumberOfFrames = 1
+            src_single.BodyPartExamined = raw_val
+            inplace = clean_and_build_dataset_inplace(
+                src_single, 1, generate_uid(), generate_uid(), CLASSIC_MR_SOP_CLASS, generate_uid(), _default_config()
+            )
+            self.assertEqual(inplace.BodyPartExamined, expected)
+
+        # MultiValue edge case and clean_tags=False preservation
+        src_mv, px = build_enhanced_mr_dataset(frame_spec)
+        src_mv.BodyPartExamined = ["Pelvis", "Other"]
+        built_mv = clean_and_build_dataset(
+            src_mv, px[0], 1, generate_uid(), generate_uid(), CLASSIC_MR_SOP_CLASS, generate_uid(), _default_config()
+        )
+        self.assertEqual(built_mv.BodyPartExamined, "PELVIS")
+
+        # clean_tags=False preserves original BodyPartExamined untouched
+        src_keep, px = build_enhanced_mr_dataset(frame_spec)
+        src_keep.BodyPartExamined = "Other"
+        kept = clean_and_build_dataset(
+            src_keep, px[0], 1, generate_uid(), generate_uid(), CLASSIC_MR_SOP_CLASS, generate_uid(),
+            _default_config(clean_tags=False),
+        )
+        self.assertEqual(kept.BodyPartExamined, "Other")
+
 
 if __name__ == "__main__":
     unittest.main()
