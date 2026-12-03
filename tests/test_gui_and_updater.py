@@ -1,7 +1,9 @@
 import hashlib
+import io
 import json
 import os
 import ssl
+import sys
 import tempfile
 import unittest
 import urllib.error
@@ -23,7 +25,17 @@ from src.gui.app import (
     save_user_config,
 )
 from src.gui.widgets import DicomViewerPanel, HUVerticalSlider
-from src.utils.updater import _open_url_with_tls_fallback, verify_file_sha256
+from src.utils import updater
+from src.utils.updater import (
+    MIN_EXE_SIZE_BYTES,
+    PYINSTALLER_COOKIE,
+    FileDownloadWorker,
+    _open_url_with_tls_fallback,
+    check_github_updates,
+    cleanup_old_exe,
+    validate_downloaded_executable,
+    verify_file_sha256,
+)
 from tests.helpers_dicom import build_enhanced_mr_dataset
 
 
@@ -184,6 +196,226 @@ class GuiAndUpdaterTests(unittest.TestCase):
             with self.assertRaises(urllib.error.URLError):
                 _open_url_with_tls_fallback(req, timeout=5)
             self.assertEqual(m_open.call_count, 1)
+
+    @staticmethod
+    def _build_valid_pyinstaller_payload(size: int = MIN_EXE_SIZE_BYTES) -> bytes:
+        body_len = size - 2 - len(PYINSTALLER_COOKIE)
+        return b"MZ" + (b"\x00" * body_len) + PYINSTALLER_COOKIE
+
+    @staticmethod
+    def _make_fake_response(chunks, status: int = 200, headers=None):
+        hdrs = headers or {}
+
+        class _FakeResp:
+            def __init__(self):
+                self.status = status
+                self._iter = iter(chunks)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def getcode(self):
+                return self.status
+
+            def info(self):
+                return hdrs
+
+            def read(self, _n=-1):
+                return next(self._iter, b"")
+
+        return _FakeResp()
+
+    def test_check_github_updates_stores_sizes_and_digests(self):
+        release_json = {
+            "tag_name": "v2.4.0",
+            "html_url": "https://github.com/Flacozyabra/DICOM_TPS_Harmonizer/releases/tag/v2.4.0",
+            "assets": [
+                {
+                    "name": "DICOM_TPS_Harmonizer.exe",
+                    "browser_download_url": "https://example.invalid/modern.exe",
+                    "size": 2097152,
+                    "digest": "sha256:AABBCCDD",
+                },
+                {
+                    "name": "DICOM_TPS_Harmonizer_Legacy.exe",
+                    "browser_download_url": "https://example.invalid/legacy.exe",
+                    "size": 1572864,
+                },
+            ],
+        }
+        api_resp = mock.MagicMock()
+        api_resp.__enter__.return_value = api_resp
+        api_resp.__exit__.return_value = False
+        api_resp.read.return_value = json.dumps(release_json).encode("utf-8")
+
+        with mock.patch.dict(updater._ASSET_SIZES, {}, clear=True), \
+             mock.patch.dict(updater._LAST_ASSET_DIGESTS, {}, clear=True), \
+             mock.patch("src.utils.updater._open_url_with_tls_fallback", return_value=api_resp):
+            tag, html_url, assets = check_github_updates()
+            self.assertEqual(tag, "v2.4.0")
+            self.assertIn("releases/tag/v2.4.0", html_url)
+            self.assertEqual(assets["DICOM_TPS_Harmonizer.exe"], "https://example.invalid/modern.exe")
+            self.assertEqual(updater._ASSET_SIZES["https://example.invalid/modern.exe"], 2097152)
+            self.assertEqual(updater._ASSET_SIZES["https://example.invalid/legacy.exe"], 1572864)
+            self.assertEqual(updater._LAST_ASSET_DIGESTS["https://example.invalid/modern.exe"], "aabbccdd")
+
+    def test_validate_downloaded_executable_checks_size_header_and_cookie(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            missing = root / "missing.exe"
+            self.assertFalse(validate_downloaded_executable(str(missing))[0])
+
+            valid_payload = self._build_valid_pyinstaller_payload(MIN_EXE_SIZE_BYTES)
+            valid_exe = root / "valid.exe"
+            valid_exe.write_bytes(valid_payload)
+            self.assertEqual(validate_downloaded_executable(str(valid_exe), expected_size=MIN_EXE_SIZE_BYTES), (True, ""))
+            self.assertFalse(validate_downloaded_executable(str(valid_exe), expected_size=MIN_EXE_SIZE_BYTES + 1)[0])
+
+            small_exe = root / "small.exe"
+            small_exe.write_bytes(b"MZ" + b"\x00" * 64 + PYINSTALLER_COOKIE)
+            self.assertFalse(validate_downloaded_executable(str(small_exe))[0])
+
+            non_mz = root / "non_mz.exe"
+            non_mz.write_bytes(b"NO" + b"\x00" * (MIN_EXE_SIZE_BYTES - 2 - len(PYINSTALLER_COOKIE)) + PYINSTALLER_COOKIE)
+            self.assertFalse(validate_downloaded_executable(str(non_mz))[0])
+
+            no_cookie = root / "no_cookie.exe"
+            no_cookie.write_bytes(b"MZ" + b"\x00" * (MIN_EXE_SIZE_BYTES - 2))
+            self.assertFalse(validate_downloaded_executable(str(no_cookie))[0])
+
+    def test_file_download_worker_resumes_with_range_and_verifies_sha256(self):
+        payload = self._build_valid_pyinstaller_payload(MIN_EXE_SIZE_BYTES)
+        total = len(payload)
+        half = total // 2
+        expected_sha = hashlib.sha256(payload).hexdigest()
+
+        resp_attempt_1 = self._make_fake_response(
+            [payload[:half], b""],
+            status=200,
+            headers={"Content-Length": str(total), "ETag": '"etag-v1"'},
+        )
+        resp_attempt_2 = self._make_fake_response(
+            [payload[half:], b""],
+            status=206,
+            headers={
+                "Content-Length": str(total - half),
+                "Content-Range": f"bytes {half}-{total - 1}/{total}",
+            },
+        )
+        seen_headers = []
+
+        def fake_open(req, timeout=0):
+            seen_headers.append(dict(req.headers))
+            return resp_attempt_1 if len(seen_headers) == 1 else resp_attempt_2
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir) / "update_new.tmp"
+            worker = FileDownloadWorker(
+                "https://example.invalid/DICOM_TPS_Harmonizer.exe",
+                str(dest),
+                expected_sha256=expected_sha,
+                expected_size=total,
+            )
+            finished_paths = []
+            errors = []
+            progress_events = []
+            worker.finished.connect(finished_paths.append)
+            worker.error.connect(errors.append)
+            worker.progress.connect(lambda p, s, d, t: progress_events.append((p, d, t)))
+
+            with mock.patch("src.utils.updater._open_url_with_tls_fallback", side_effect=fake_open), \
+                 mock.patch("src.utils.updater.time.sleep"):
+                worker.run()
+
+            self.assertEqual(errors, [])
+            self.assertEqual(finished_paths, [str(dest)])
+            self.assertEqual(dest.read_bytes(), payload)
+            self.assertEqual(len(seen_headers), 2)
+            self.assertNotIn("Range", seen_headers[0])
+            self.assertEqual(seen_headers[1].get("Range"), f"bytes={half}-")
+            self.assertEqual(seen_headers[1].get("If-range", seen_headers[1].get("If-Range")), '"etag-v1"')
+            self.assertEqual(progress_events[-1], (100, total, total))
+
+    def test_file_download_worker_resets_partial_on_http_416_and_retries(self):
+        payload = self._build_valid_pyinstaller_payload(MIN_EXE_SIZE_BYTES)
+        total = len(payload)
+        half = total // 2
+
+        resp_attempt_1 = self._make_fake_response(
+            [payload[:half], b""],
+            status=200,
+            headers={"Content-Length": str(total)},
+        )
+        http_416 = urllib.error.HTTPError(
+            "https://example.invalid/DICOM_TPS_Harmonizer.exe",
+            416,
+            "Range Not Satisfiable",
+            {},
+            io.BytesIO(b""),
+        )
+        resp_attempt_3 = self._make_fake_response(
+            [payload, b""],
+            status=200,
+            headers={"Content-Length": str(total)},
+        )
+        seen_headers = []
+
+        def fake_open(req, timeout=0):
+            seen_headers.append(dict(req.headers))
+            if len(seen_headers) == 1:
+                return resp_attempt_1
+            if len(seen_headers) == 2:
+                raise http_416
+            return resp_attempt_3
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir) / "update_new.tmp"
+            worker = FileDownloadWorker(
+                "https://example.invalid/DICOM_TPS_Harmonizer.exe",
+                str(dest),
+                expected_size=total,
+            )
+            finished_paths = []
+            errors = []
+            worker.finished.connect(finished_paths.append)
+            worker.error.connect(errors.append)
+
+            with mock.patch("src.utils.updater._open_url_with_tls_fallback", side_effect=fake_open), \
+                 mock.patch("src.utils.updater.time.sleep"):
+                worker.run()
+
+            self.assertEqual(errors, [])
+            self.assertEqual(finished_paths, [str(dest)])
+            self.assertEqual(dest.read_bytes(), payload)
+            self.assertEqual(len(seen_headers), 3)
+            self.assertIn("Range", seen_headers[1])
+            self.assertNotIn("Range", seen_headers[2])
+
+    def test_cleanup_old_exe_removes_stale_update_files(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            exe_path = root / "DICOM_TPS_Harmonizer.exe"
+            exe_path.write_bytes(b"MZ")
+            old_exe = root / "_old_DICOM_TPS_Harmonizer.exe"
+            old_exe.write_bytes(b"old")
+            bat = root / "_restart_update.bat"
+            bat.write_text("@echo off", encoding="utf-8")
+            tmp_file = root / "update_new.tmp"
+            tmp_file.write_bytes(b"partial")
+            keep = root / "keep_me.txt"
+            keep.write_text("ok", encoding="utf-8")
+
+            with mock.patch.object(sys, "executable", str(exe_path)):
+                cleanup_old_exe()
+
+            self.assertFalse(old_exe.exists())
+            self.assertFalse(bat.exists())
+            self.assertFalse(tmp_file.exists())
+            self.assertTrue(exe_path.exists())
+            self.assertTrue(keep.exists())
 
     def test_build_spec_excludes_unused_qt_opengl_binaries(self):
         from build_PyQt6 import _inject_spec_binary_exclusions
