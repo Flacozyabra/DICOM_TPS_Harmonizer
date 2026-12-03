@@ -7,7 +7,9 @@ from unittest import mock
 
 import numpy as np
 import pydicom
-from pydicom.uid import generate_uid
+from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
+from pydicom.sequence import Sequence as DicomSequence
+from pydicom.uid import ExplicitVRLittleEndian, generate_uid
 
 from src.core.config import ProcessingConfig
 from src.core.converter import ENHANCED_CONTAINER_TAGS_TUPLES
@@ -507,6 +509,231 @@ class ProcessorMultiframeTests(unittest.TestCase):
             proc_partial.process()
             self.assertEqual(proc_partial.success_count, 4)
             self.assertTrue(any("Reading DICOM headers (1 files)" in msg for _, msg in partial_logger.records))
+
+    def test_preserves_and_relinks_rt_objects_with_modality_prefixes(self):
+        axial = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+        study_uid = generate_uid()
+        ct_series_uid = generate_uid()
+        for_uid = generate_uid()
+        ct_sop_1 = generate_uid()
+        ct_sop_2 = generate_uid()
+        rs_sop = generate_uid()
+        rp_sop = generate_uid()
+        rd_sop = generate_uid()
+
+        def _make_ct(inst_num: int, z_pos: float, sop_uid: str) -> Dataset:
+            ds, _ = build_enhanced_mr_dataset(
+                [{"position": (0.0, 0.0, z_pos), "orientation": axial}],
+                study_uid=study_uid,
+                series_uid=ct_series_uid,
+                series_number=2,
+                series_description="Body 5.0",
+                for_uid=for_uid,
+            )
+            ds.Modality = "CT"
+            ds.SOPClassUID = "1.2.840.10008.5.1.4.1.1.2"
+            ds.SOPInstanceUID = sop_uid
+            ds.NumberOfFrames = 1
+            ds.InstanceNumber = inst_num
+            ds.ImagePositionPatient = [0.0, 0.0, z_pos]
+            ds.ImageOrientationPatient = list(axial)
+            ds.BodyPartExamined = "Other"
+            return ds
+
+        def _new_file_ds(sop_class: str, sop_uid: str) -> FileDataset:
+            fm = FileMetaDataset()
+            fm.MediaStorageSOPClassUID = sop_class
+            fm.MediaStorageSOPInstanceUID = sop_uid
+            fm.ImplementationClassUID = pydicom.uid.PYDICOM_IMPLEMENTATION_UID
+            fm.TransferSyntaxUID = ExplicitVRLittleEndian
+            fds = FileDataset(None, {}, file_meta=fm, preamble=b"\0" * 128)
+            fds.is_little_endian = True
+            fds.is_implicit_VR = False
+            fds.SOPClassUID = sop_class
+            fds.SOPInstanceUID = sop_uid
+            return fds
+
+        def _make_rtstruct() -> FileDataset:
+            ds = _new_file_ds("1.2.840.10008.5.1.4.1.1.481.3", rs_sop)
+            ds.PatientName = "Test^Patient"
+            ds.PatientID = "PAT001"
+            ds.Modality = "RTSTRUCT"
+            ds.StudyInstanceUID = study_uid
+            ds.SeriesInstanceUID = generate_uid()
+            ds.StructureSetLabel = "STRCTRLABEL"
+            ds.BodyPartExamined = "Other"
+            ds.add_new((0x0019, 0x0010), "LO", "VENDOR_PRIV")
+            ds.add_new((0x0019, 0x1001), "LO", "SHOULD_BE_REMOVED")
+
+            ci1 = Dataset()
+            ci1.ReferencedSOPClassUID = "1.2.840.10008.5.1.4.1.1.2"
+            ci1.ReferencedSOPInstanceUID = ct_sop_1
+            ci2 = Dataset()
+            ci2.ReferencedSOPClassUID = "1.2.840.10008.5.1.4.1.1.2"
+            ci2.ReferencedSOPInstanceUID = ct_sop_2
+
+            rt_ser = Dataset()
+            rt_ser.SeriesInstanceUID = ct_series_uid
+            rt_ser.ContourImageSequence = DicomSequence([ci1, ci2])
+
+            rt_st = Dataset()
+            rt_st.ReferencedSOPClassUID = "1.2.840.10008.3.1.2.3.1"
+            rt_st.ReferencedSOPInstanceUID = study_uid
+            rt_st.RTReferencedSeriesSequence = DicomSequence([rt_ser])
+
+            ref_for = Dataset()
+            ref_for.FrameOfReferenceUID = for_uid
+            ref_for.RTReferencedStudySequence = DicomSequence([rt_st])
+            ds.ReferencedFrameOfReferenceSequence = DicomSequence([ref_for])
+
+            roi_item = Dataset()
+            roi_item.ROINumber = 1
+            roi_item.ROIName = "PTV"
+            roi_item.ReferencedFrameOfReferenceUID = for_uid
+            ds.StructureSetROISequence = DicomSequence([roi_item])
+            return ds
+
+        def _make_rtplan() -> FileDataset:
+            ds = _new_file_ds("1.2.840.10008.5.1.4.1.1.481.5", rp_sop)
+            ds.PatientName = "Test^Patient"
+            ds.PatientID = "PAT001"
+            ds.Modality = "RTPLAN"
+            ds.StudyInstanceUID = study_uid
+            ds.SeriesInstanceUID = generate_uid()
+            ds.FrameOfReferenceUID = for_uid
+            ds.RTPlanLabel = "Prostate_VMAT"
+            ds.add_new((0x300B, 0x0010), "LO", "PLAN_PRIV")
+            ds.add_new((0x300B, 0x1001), "LO", "DROP_ME")
+
+            ref_ss = Dataset()
+            ref_ss.ReferencedSOPClassUID = "1.2.840.10008.5.1.4.1.1.481.3"
+            ref_ss.ReferencedSOPInstanceUID = rs_sop
+            ds.ReferencedStructureSetSequence = DicomSequence([ref_ss])
+            return ds
+
+        def _make_rtdose() -> FileDataset:
+            ds = _new_file_ds("1.2.840.10008.5.1.4.1.1.481.2", rd_sop)
+            ds.PatientName = "Test^Patient"
+            ds.PatientID = "PAT001"
+            ds.Modality = "RTDOSE"
+            ds.StudyInstanceUID = study_uid
+            ds.SeriesInstanceUID = generate_uid()
+            ds.FrameOfReferenceUID = for_uid
+            ds.DoseSummationType = "PLAN"
+            ds.Rows = 4
+            ds.Columns = 4
+            ds.NumberOfFrames = 3
+            ds.SamplesPerPixel = 1
+            ds.PhotometricInterpretation = "MONOCHROME2"
+            ds.BitsAllocated = 32
+            ds.BitsStored = 32
+            ds.HighBit = 31
+            ds.PixelRepresentation = 0
+            ds.DoseGridScaling = 0.001
+            ds.GridFrameOffsetVector = [0.0, 2.5, 5.0]
+            dose_arr = np.arange(3 * 4 * 4, dtype=np.uint32).reshape((3, 4, 4))
+            ds.PixelData = dose_arr.tobytes()
+            ds["PixelData"].VR = "OW"
+
+            ref_rp = Dataset()
+            ref_rp.ReferencedSOPClassUID = "1.2.840.10008.5.1.4.1.1.481.5"
+            ref_rp.ReferencedSOPInstanceUID = rp_sop
+            ds.ReferencedRTPlanSequence = DicomSequence([ref_rp])
+            return ds
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            in_dir = Path(tmpdir) / "in"
+            out_new = Path(tmpdir) / "out_new"
+            out_keep = Path(tmpdir) / "out_keep"
+            in_dir.mkdir(parents=True, exist_ok=True)
+
+            save_dataset(_make_ct(1, 0.0, ct_sop_1), in_dir / "ct_01.dcm")
+            save_dataset(_make_ct(2, 2.5, ct_sop_2), in_dir / "ct_02.dcm")
+            # Extensionless UID-dot and plain extensionless RT filenames
+            save_dataset(_make_rtstruct(), in_dir / "RS.1.2.3.0")
+            save_dataset(_make_rtplan(), in_dir / "RP_NOEXT")
+            save_dataset(_make_rtdose(), in_dir / "rtdose.dcm")
+
+            # 1) Scan + process with new_uids=True, clean_tags=True
+            scan_proc = DicomProcessor(
+                in_dir, out_new, _default_config(new_uids=True, clean_tags=True),
+                MemoryLogger(), threading.Event(), lang="en",
+            )
+            tree = scan_proc.scan_input_directory()
+            self.assertEqual(len(scan_proc.header_cache), 5)
+            studies = next(iter(tree.values()))
+            series_map = next(iter(studies.values()))
+            self.assertEqual(len(series_map), 4)
+
+            proc, _ = self._run_processor(in_dir, out_new, _default_config(new_uids=True, clean_tags=True))
+            self.assertEqual(proc.success_count, 5)
+            self.assertEqual(proc.error_count, 0)
+            self.assertEqual(proc.no_pixel_count, 0)
+
+            patient_dir = out_new / "Test^Patient_PAT001"
+            # RT files must reside directly inside the CT series folder (no separate RT subfolders)
+            subfolders = [p for p in patient_dir.iterdir() if p.is_dir()]
+            self.assertEqual(len(subfolders), 1)
+            ct_dir = subfolders[0]
+            filenames = sorted(p.name for p in ct_dir.iterdir())
+            self.assertEqual(
+                filenames,
+                ["CT_0001.dcm", "CT_0002.dcm", "RTD_PLAN.dcm", "RTP_Prostate_VMAT.dcm", "STR_STRCTRLABEL.dcm"],
+            )
+
+            ct1_out = pydicom.dcmread(str(ct_dir / "CT_0001.dcm"))
+            ct2_out = pydicom.dcmread(str(ct_dir / "CT_0002.dcm"))
+            rs_out = pydicom.dcmread(str(ct_dir / "STR_STRCTRLABEL.dcm"))
+            rp_out = pydicom.dcmread(str(ct_dir / "RTP_Prostate_VMAT.dcm"))
+            rd_out = pydicom.dcmread(str(ct_dir / "RTD_PLAN.dcm"))
+
+            self.assertNotIn((0x0018, 0x0015), ct1_out)
+            self.assertNotIn((0x0018, 0x0015), rs_out)
+            self.assertFalse(any(t.is_private for t in rs_out.keys()))
+            self.assertFalse(any(t.is_private for t in rp_out.keys()))
+            self.assertEqual(str(rs_out.SOPClassUID), "1.2.840.10008.5.1.4.1.1.481.3")
+            self.assertEqual(str(rp_out.SOPClassUID), "1.2.840.10008.5.1.4.1.1.481.5")
+            self.assertEqual(str(rd_out.SOPClassUID), "1.2.840.10008.5.1.4.1.1.481.2")
+
+            # Verify full UID cross-link chain after remapping
+            self.assertNotEqual(str(ct1_out.StudyInstanceUID), study_uid)
+            self.assertEqual(str(rs_out.StudyInstanceUID), str(ct1_out.StudyInstanceUID))
+            self.assertEqual(str(rp_out.StudyInstanceUID), str(ct1_out.StudyInstanceUID))
+            self.assertEqual(str(rd_out.StudyInstanceUID), str(ct1_out.StudyInstanceUID))
+
+            ref_for_item = rs_out.ReferencedFrameOfReferenceSequence[0]
+            self.assertEqual(str(ref_for_item.FrameOfReferenceUID), str(ct1_out.FrameOfReferenceUID))
+            self.assertEqual(str(rp_out.FrameOfReferenceUID), str(ct1_out.FrameOfReferenceUID))
+            self.assertEqual(str(rd_out.FrameOfReferenceUID), str(ct1_out.FrameOfReferenceUID))
+
+            rt_study_ref = ref_for_item.RTReferencedStudySequence[0]
+            self.assertEqual(str(rt_study_ref.ReferencedSOPInstanceUID), str(ct1_out.StudyInstanceUID))
+            rt_series_ref = rt_study_ref.RTReferencedSeriesSequence[0]
+            self.assertEqual(str(rt_series_ref.SeriesInstanceUID), str(ct1_out.SeriesInstanceUID))
+            contour_sops = [str(ci.ReferencedSOPInstanceUID) for ci in rt_series_ref.ContourImageSequence]
+            self.assertEqual(contour_sops, [str(ct1_out.SOPInstanceUID), str(ct2_out.SOPInstanceUID)])
+
+            self.assertEqual(str(rp_out.ReferencedStructureSetSequence[0].ReferencedSOPInstanceUID), str(rs_out.SOPInstanceUID))
+            self.assertEqual(str(rd_out.ReferencedRTPlanSequence[0].ReferencedSOPInstanceUID), str(rp_out.SOPInstanceUID))
+            self.assertEqual(int(rd_out.NumberOfFrames), 3)
+            self.assertEqual(rd_out.pixel_array.shape, (3, 4, 4))
+
+            # 2) With new_uids=False, original SOPInstanceUIDs and references are preserved
+            proc_keep, _ = self._run_processor(in_dir, out_keep, _default_config(new_uids=False, clean_tags=True))
+            self.assertEqual(proc_keep.success_count, 5)
+            ct_dir_keep = next(p for p in (out_keep / "Test^Patient_PAT001").iterdir() if p.is_dir())
+            ct1_k = pydicom.dcmread(str(ct_dir_keep / "CT_0001.dcm"))
+            rs_k = pydicom.dcmread(str(ct_dir_keep / "STR_STRCTRLABEL.dcm"))
+            rp_k = pydicom.dcmread(str(ct_dir_keep / "RTP_Prostate_VMAT.dcm"))
+            rd_k = pydicom.dcmread(str(ct_dir_keep / "RTD_PLAN.dcm"))
+            self.assertEqual(str(ct1_k.SOPInstanceUID), ct_sop_1)
+            self.assertEqual(str(rs_k.SOPInstanceUID), rs_sop)
+            self.assertEqual(str(rp_k.SOPInstanceUID), rp_sop)
+            self.assertEqual(str(rd_k.SOPInstanceUID), rd_sop)
+            self.assertEqual(
+                str(rs_k.ReferencedFrameOfReferenceSequence[0].RTReferencedStudySequence[0].RTReferencedSeriesSequence[0].ContourImageSequence[0].ReferencedSOPInstanceUID),
+                ct_sop_1,
+            )
 
 
 if __name__ == "__main__":

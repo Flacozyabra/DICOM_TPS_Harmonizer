@@ -17,6 +17,7 @@ from src.core.converter import (
     MultiframeFrameMeta,
     clean_and_build_dataset,
     clean_and_build_dataset_inplace,
+    clean_and_remap_rt_dataset,
     copy_geometry_and_rescale,
     extract_multiframe_frames,
     save_dicom_file,
@@ -33,6 +34,70 @@ SOP_CLASS_MAPPING = {
     'US': '1.2.840.10008.5.1.4.1.1.6.1',   # Ultrasound Image Storage
 }
 DEFAULT_SOP_CLASS = '1.2.840.10008.5.1.4.1.1.7'  # Secondary Capture Image Storage
+
+RT_MODALITIES = frozenset({'RTSTRUCT', 'RTPLAN', 'RTDOSE'})
+RT_FILENAME_PREFIXES = {
+    'RTSTRUCT': 'STR',
+    'RTPLAN': 'RTP',
+    'RTDOSE': 'RTD',
+}
+RT_SOP_CLASS_FALLBACKS = {
+    'RTSTRUCT': '1.2.840.10008.5.1.4.1.1.481.3',
+    'RTPLAN': '1.2.840.10008.5.1.4.1.1.481.5',
+    'RTDOSE': '1.2.840.10008.5.1.4.1.1.481.2',
+}
+RT_PROCESS_ORDER = {'RTSTRUCT': 0, 'RTPLAN': 1, 'RTDOSE': 2}
+
+
+def _is_dicom_candidate_file(file_path: Path) -> bool:
+    """Return True for .dcm/.str/.rtp/.rtd files, extensionless files, and numeric-suffix UID filenames."""
+    if not file_path.is_file():
+        return False
+    suffix = file_path.suffix.lower()
+    if suffix in ('.dcm', '.str', '.rtp', '.rtd'):
+        return True
+    if '.' not in file_path.name:
+        return True
+    return suffix.startswith('.') and len(suffix) > 1 and suffix[1:].isdigit()
+
+
+def _build_rt_output_filename(
+    modality: str,
+    hdr_meta: dict,
+    instance_number: int,
+    used_names: Set[str],
+) -> str:
+    """Generate a collision-safe STR_/RTP_/RTD_ filename from RT label tags or instance fallback."""
+    prefix = RT_FILENAME_PREFIXES.get(modality, make_safe_filename(modality) or 'RT')
+    label_candidates: Tuple[str, ...]
+    if modality == 'RTSTRUCT':
+        label_candidates = (hdr_meta.get('StructureSetLabel') or '', hdr_meta.get('SeriesDescription') or '')
+    elif modality == 'RTPLAN':
+        label_candidates = (hdr_meta.get('RTPlanLabel') or '', hdr_meta.get('SeriesDescription') or '')
+    elif modality == 'RTDOSE':
+        label_candidates = (hdr_meta.get('DoseSummationType') or '', hdr_meta.get('SeriesDescription') or '')
+    else:
+        label_candidates = (hdr_meta.get('SeriesDescription') or '',)
+
+    chosen_raw = ''
+    for cand in label_candidates:
+        cleaned = str(cand).strip()
+        if cleaned and cleaned.lower() != 'nodescription':
+            chosen_raw = cleaned
+            break
+
+    safe_label = make_safe_filename(chosen_raw).strip('_') if chosen_raw else ''
+    if not safe_label:
+        safe_label = f"{instance_number:04d}"
+
+    base_name = f"{prefix}_{safe_label}"
+    candidate = f"{base_name}.dcm"
+    dup_idx = 2
+    while candidate in used_names:
+        candidate = f"{base_name}_{dup_idx}.dcm"
+        dup_idx += 1
+    used_names.add(candidate)
+    return candidate
 
 
 def _build_subseries_labels(
@@ -124,7 +189,8 @@ def _check_dataset_pixel_integrity(ds: pydicom.Dataset) -> Optional[Tuple[int, i
     cols = as_int(ds.get('Columns')) or 0
     bits = as_int(ds.get('BitsAllocated')) or 16
     samples = as_int(ds.get('SamplesPerPixel')) or 1
-    expected_len = rows * cols * samples * (bits // 8)
+    n_frames = max(1, as_int(ds.get('NumberOfFrames')) or 1)
+    expected_len = rows * cols * samples * n_frames * max(1, bits // 8)
     actual_len = len(pixel_bytes)
     if expected_len > 0 and actual_len != expected_len:
         return actual_len, expected_len
@@ -173,6 +239,9 @@ def _record_verified_slice(
         results['logs'].append(('log_pixel_length_error', out_path.name, mismatch[0], mismatch[1]))
         return False
 
+    if modality in RT_MODALITIES:
+        return True
+
     ipp = getattr(ds, 'ImagePositionPatient', None)
     ipp_tuple: Optional[Tuple[float, float, float]] = None
     if ipp is not None and len(ipp) >= 3:
@@ -195,6 +264,7 @@ def _process_batch_task(batch_task: dict) -> dict:
     """
     tasks = batch_task['tasks']
     config = batch_task['config']
+    uid_maps = batch_task.get('uid_maps') or {}
 
     results = {
         'status': 'success',
@@ -224,6 +294,8 @@ def _process_batch_task(batch_task: dict) -> dict:
         series_folder = task['series_folder']
         output_filename = task.get('output_filename')
         mf_file_suffix = task.get('mf_file_suffix', '')
+        sop_uid_mapped = task.get('sop_uid_mapped')
+        is_rt = modality in RT_MODALITIES
 
         series_stats = results['series_stats'].setdefault(
             series_uid_mapped,
@@ -242,11 +314,12 @@ def _process_batch_task(batch_task: dict) -> dict:
         try:
             ds_full = safe_dcmread(file_path, stop_before_pixels=False)
 
-            # Защита от файлов без пикселей
-            has_pixels = any(tag in ds_full for tag in ['PixelData', 'FloatPixelData', 'DoubleFloatPixelData'])
-            if not has_pixels:
-                results['no_pixel_count'] += 1
-                continue
+            if not is_rt:
+                # Защита от файлов без пикселей
+                has_pixels = any(tag in ds_full for tag in ['PixelData', 'FloatPixelData', 'DoubleFloatPixelData'])
+                if not has_pixels:
+                    results['no_pixel_count'] += 1
+                    continue
 
         except Exception as e:
             tb = traceback.format_exc()
@@ -255,6 +328,47 @@ def _process_batch_task(batch_task: dict) -> dict:
             series_stats['errors'] += 1
             results['logs'].append(('log_pixel_error', filename, str(e)))
             results['logs'].append(('traceback', tb))
+            continue
+
+        if is_rt:
+            try:
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                cleaned_ds = clean_and_remap_rt_dataset(
+                    src_ds=ds_full,
+                    study_uid=study_uid_mapped,
+                    series_uid=series_uid_mapped,
+                    sop_instance_uid=sop_uid_mapped or generate_uid(),
+                    config=config,
+                    study_uid_map=uid_maps.get('study'),
+                    series_uid_map=uid_maps.get('series'),
+                    for_uid_map=uid_maps.get('for'),
+                    sop_uid_map=uid_maps.get('sop'),
+                    sop_class_map=uid_maps.get('sop_class'),
+                    fallback_sop_class=sop_class,
+                )
+                cleaned_ds.PatientName = pat_name
+                cleaned_ds.PatientID = pat_id
+
+                prefix = RT_FILENAME_PREFIXES.get(modality, make_safe_filename(modality) or 'RT')
+                fname = output_filename or f"{prefix}_{instance_number:04d}.dcm"
+                out_path = dest_dir / fname
+                save_dicom_file(out_path, cleaned_ds, config.explicit_vr)
+                if _record_verified_slice(
+                    results, cleaned_ds, out_path, modality, pat_name, series_folder
+                ):
+                    results['success_count'] += 1
+                    series_stats['success'] += 1
+                else:
+                    results['error_count'] += 1
+                    series_stats['errors'] += 1
+                    results['status'] = 'error'
+            except Exception as e:
+                tb = traceback.format_exc()
+                results['logs'].append(('log_save_error', filename, str(e)))
+                results['logs'].append(('traceback', tb))
+                results['error_count'] += 1
+                series_stats['errors'] += 1
+                results['status'] = 'error'
             continue
 
         is_multiframe = (as_int(ds_full.get('NumberOfFrames')) or 1) > 1
@@ -337,6 +451,7 @@ def _process_batch_task(batch_task: dict) -> dict:
 
                 target_dir.mkdir(parents=True, exist_ok=True)
                 slice_suffix = '' if has_multiple_subseries else mf_file_suffix
+                mod_prefix = make_safe_filename(modality) or 'IMG'
 
                 for inst_idx, frame_meta in enumerate(group_frames, start=1):
                     frame_idx = frame_meta.index
@@ -376,7 +491,7 @@ def _process_batch_task(batch_task: dict) -> dict:
                             frame_meta=frame_meta,
                         )
 
-                        out_path = target_dir / f"slice_{inst_idx:04d}{slice_suffix}.dcm"
+                        out_path = target_dir / f"{mod_prefix}_{inst_idx:04d}{slice_suffix}.dcm"
                         save_dicom_file(out_path, cleaned_ds, config.explicit_vr)
                         if _record_verified_slice(
                             results, cleaned_ds, out_path, modality, pat_name, target_dir.name
@@ -411,7 +526,8 @@ def _process_batch_task(batch_task: dict) -> dict:
                     series_uid=series_uid_mapped,
                     sop_class=sop_class,
                     for_uid=for_uid_mapped,
-                    config=config
+                    config=config,
+                    sop_instance_uid=sop_uid_mapped,
                 )
 
                 cleaned_ds.PatientName = pat_name
@@ -426,7 +542,8 @@ def _process_batch_task(batch_task: dict) -> dict:
                     frame_idx=0
                 )
 
-                fname = output_filename or f"slice_{instance_number:04d}.dcm"
+                mod_prefix = make_safe_filename(modality) or 'IMG'
+                fname = output_filename or f"{mod_prefix}_{instance_number:04d}.dcm"
                 out_path = dest_dir / fname
                 save_dicom_file(out_path, cleaned_ds, config.explicit_vr)
                 if _record_verified_slice(
@@ -465,6 +582,44 @@ def _compute_worker_count(num_batches: int, cpu_count: Optional[int] = None) -> 
     return min(num_batches, target_workers)
 
 
+def _extract_ref_sop_uids(ds: Any, seq_attr: str) -> List[str]:
+    """Extract ReferencedSOPInstanceUID strings from a top-level DICOM reference sequence."""
+    seq = getattr(ds, seq_attr, None)
+    if not seq:
+        return []
+    out: List[str] = []
+    for item in seq:
+        val = getattr(item, 'ReferencedSOPInstanceUID', None)
+        if val:
+            out.append(str(val))
+    return out
+
+
+def _extract_rt_ref_links(ds: Any) -> Tuple[List[str], List[str]]:
+    """Extract ReferencedFrameOfReferenceUIDs and RTReferencedSeriesUIDs from RTSTRUCT."""
+    ref_fors: List[str] = []
+    ref_series: List[str] = []
+    seq = getattr(ds, 'ReferencedFrameOfReferenceSequence', None)
+    if seq:
+        for ref_for in seq:
+            for_val = getattr(ref_for, 'FrameOfReferenceUID', None)
+            if for_val:
+                ref_fors.append(str(for_val))
+            for rt_study in getattr(ref_for, 'RTReferencedStudySequence', []) or ():
+                for rt_ser in getattr(rt_study, 'RTReferencedSeriesSequence', []) or ():
+                    ser_val = getattr(rt_ser, 'SeriesInstanceUID', None)
+                    if ser_val:
+                        ref_series.append(str(ser_val))
+
+    top_ref_series = getattr(ds, 'ReferencedSeriesSequence', None)
+    if top_ref_series:
+        for ref_ser in top_ref_series:
+            ser_val = getattr(ref_ser, 'SeriesInstanceUID', None)
+            if ser_val:
+                ref_series.append(str(ser_val))
+    return ref_fors, ref_series
+
+
 def _extract_header_meta(ds: Any) -> dict:
     """Extract lightweight planning metadata dict from a pydicom Dataset."""
     if isinstance(ds, dict):
@@ -474,6 +629,8 @@ def _extract_header_meta(ds: Any) -> dict:
     raw_pat_id = getattr(ds, 'PatientID', 'UNKNOWN')
     raw_study_uid = getattr(ds, 'StudyInstanceUID', 'unknown_study')
     raw_series_uid = getattr(ds, 'SeriesInstanceUID', 'unknown_series')
+    raw_sop_uid = getattr(ds, 'SOPInstanceUID', None)
+    raw_sop_class = getattr(ds, 'SOPClassUID', None)
     raw_series_num = ds.get('SeriesNumber')
     raw_image_type: List[str] = []
     try:
@@ -486,11 +643,15 @@ def _extract_header_meta(ds: Any) -> dict:
     except Exception:
         pass
 
+    ref_fors, ref_series = _extract_rt_ref_links(ds)
+
     return {
         'PatientName': str(raw_pat_name) if raw_pat_name else 'UNKNOWN',
         'PatientID': str(raw_pat_id) if raw_pat_id else 'UNKNOWN',
         'StudyInstanceUID': str(raw_study_uid) if raw_study_uid else 'unknown_study',
         'SeriesInstanceUID': str(raw_series_uid) if raw_series_uid else 'unknown_series',
+        'SOPInstanceUID': str(raw_sop_uid) if raw_sop_uid else None,
+        'SOPClassUID': str(raw_sop_class) if raw_sop_class else None,
         'FrameOfReferenceUID': str(ds.FrameOfReferenceUID) if getattr(ds, 'FrameOfReferenceUID', None) else None,
         'StudyDate': str(getattr(ds, 'StudyDate', '') or ''),
         'StudyDescription': str(getattr(ds, 'StudyDescription', 'NoDescription')),
@@ -502,6 +663,13 @@ def _extract_header_meta(ds: Any) -> dict:
         'ImagePositionPatient': as_floats(ds.get('ImagePositionPatient')),
         'ImageOrientationPatient': as_floats(ds.get('ImageOrientationPatient')),
         'ImageType': raw_image_type,
+        'StructureSetLabel': str(getattr(ds, 'StructureSetLabel', '') or ''),
+        'RTPlanLabel': str(getattr(ds, 'RTPlanLabel', '') or ''),
+        'DoseSummationType': str(getattr(ds, 'DoseSummationType', '') or ''),
+        'ReferencedFrameOfReferenceUIDs': ref_fors,
+        'ReferencedSeriesUIDs': ref_series,
+        'ReferencedStructureSetUIDs': _extract_ref_sop_uids(ds, 'ReferencedStructureSetSequence'),
+        'ReferencedRTPlanUIDs': _extract_ref_sop_uids(ds, 'ReferencedRTPlanSequence'),
     }
 
 
@@ -531,7 +699,8 @@ def _extract_scan_problem_flags(ds: Any) -> dict:
     except Exception:
         pass
     try:
-        if hasattr(ds, 'BitsAllocated') and ds.BitsAllocated != 16:
+        modality = str(getattr(ds, 'Modality', '') or '')
+        if modality not in RT_MODALITIES and hasattr(ds, 'BitsAllocated') and ds.BitsAllocated != 16:
             flags['bits_allocated'] = True
     except Exception:
         pass
@@ -615,8 +784,14 @@ class DicomProcessor:
         self.study_uid_map: Dict[str, str] = {}
         self.series_uid_map: Dict[str, str] = {}
         self.for_uid_map: Dict[str, str] = {}
+        self.sop_uid_map: Dict[str, str] = {}
+        self.sop_class_map: Dict[str, str] = {}
         self.series_counters: Dict[str, int] = {}
         self.assigned_dest_dirs: Dict[Path, str] = {}
+        self.series_dest_dirs: Dict[str, Path] = {}
+        self.for_dest_dirs: Dict[str, Path] = {}
+        self.study_dest_dirs: Dict[str, Path] = {}
+        self.sop_dest_dirs: Dict[str, Path] = {}
         self.dest_dir_used_names: Dict[Path, Set[str]] = {}
         self.dest_dir_mf_counts: Dict[Path, int] = {}
         self._progress_current: int = 0
@@ -682,11 +857,10 @@ class DicomProcessor:
                     return
 
                 self.logger.log(self.loc("log_search_files"))
-                all_files = []
-                for file_path in self.input_dir.rglob("*"):
-                    if file_path.is_file():
-                        if file_path.suffix.lower() == '.dcm' or '.' not in file_path.name:
-                            all_files.append(file_path)
+                all_files = [
+                    file_path for file_path in self.input_dir.rglob("*")
+                    if _is_dicom_candidate_file(file_path)
+                ]
 
             total_files = len(all_files)
             if total_files == 0:
@@ -699,7 +873,17 @@ class DicomProcessor:
             self._progress_total = total_files * 4
             self.logger.update_progress(0, self._progress_total)
 
+            self.study_uid_map.clear()
+            self.series_uid_map.clear()
+            self.for_uid_map.clear()
+            self.sop_uid_map.clear()
+            self.sop_class_map.clear()
+            self.series_counters.clear()
             self.assigned_dest_dirs.clear()
+            self.series_dest_dirs.clear()
+            self.for_dest_dirs.clear()
+            self.study_dest_dirs.clear()
+            self.sop_dest_dirs.clear()
             self.dest_dir_used_names.clear()
             self.dest_dir_mf_counts.clear()
             start_time = datetime.now()
@@ -774,9 +958,19 @@ class DicomProcessor:
 
                         _append_meta_to_series(file_path, hdr_meta)
 
-            # Собираем все подзадачи
+            # Plan image series first, then RTSTRUCT -> RTPLAN -> RTDOSE so cross-object UIDs & folders resolve cleanly
+            image_series_groups = []
+            rt_series_groups = []
+            for group_key, items in series_groups.items():
+                mod = _extract_header_meta(items[0][1])['Modality']
+                if mod in RT_MODALITIES:
+                    rt_series_groups.append((RT_PROCESS_ORDER.get(mod, 99), group_key, items))
+                else:
+                    image_series_groups.append((group_key, items))
+            rt_series_groups.sort(key=lambda entry: entry[0])
+
             sub_tasks = []
-            for (pat_name, pat_id, study_uid, series_uid), items in series_groups.items():
+            for (pat_name, pat_id, study_uid, series_uid), items in image_series_groups:
                 if self.stop_event.is_set():
                     break
 
@@ -801,23 +995,42 @@ class DicomProcessor:
                         items, segment_idx=0, total_files=total_files, tasks_list=sub_tasks
                     )
 
+            for _, (pat_name, pat_id, study_uid, series_uid), items in rt_series_groups:
+                if self.stop_event.is_set():
+                    break
+                self._prepare_tasks_for_segment(
+                    pat_name, pat_id, study_uid, series_uid,
+                    items, segment_idx=0, total_files=total_files, tasks_list=sub_tasks
+                )
+
             # Group sub_tasks by series_uid_mapped into adaptive batches (1..15 files per batch)
             from collections import defaultdict
             series_tasks = defaultdict(list)
             for task in sub_tasks:
                 series_tasks[task['series_uid_mapped']].append(task)
 
+            rt_uid_maps = {
+                'study': self.study_uid_map,
+                'series': self.series_uid_map,
+                'for': self.for_uid_map,
+                'sop': self.sop_uid_map,
+                'sop_class': self.sop_class_map,
+            }
             batch_tasks = []
             series_remaining_batches: Dict[str, int] = defaultdict(int)
             series_agg_stats: Dict[str, dict] = {}
             for s_uid, s_tasks in series_tasks.items():
                 chunk_size = _compute_adaptive_chunk_size(len(s_tasks))
+                has_rt_task = any(t['modality'] in RT_MODALITIES for t in s_tasks)
                 for i in range(0, len(s_tasks), chunk_size):
-                    batch_tasks.append({
+                    b_dict = {
                         'series_uid': s_uid,
                         'tasks': s_tasks[i:i + chunk_size],
                         'config': self.config,
-                    })
+                    }
+                    if has_rt_task:
+                        b_dict['uid_maps'] = rt_uid_maps
+                    batch_tasks.append(b_dict)
                     series_remaining_batches[s_uid] += 1
 
             # Выполняем задачи в пуле процессов
@@ -973,6 +1186,40 @@ class DicomProcessor:
                     self._progress_current = self._progress_total
                 self.logger.update_progress(min(self._progress_current, self._progress_total), self._progress_total)
 
+    def _resolve_rt_dest_dir(
+        self,
+        modality: str,
+        first_meta: dict,
+        orig_study_uid: str,
+        patient_folder: str,
+    ) -> Path:
+        """Place RT files directly inside the referenced image series folder (or study/patient root)."""
+        if modality == 'RTSTRUCT':
+            for ref_ser in first_meta.get('ReferencedSeriesUIDs') or ():
+                if ref_ser in self.series_dest_dirs:
+                    return self.series_dest_dirs[ref_ser]
+            for ref_for in first_meta.get('ReferencedFrameOfReferenceUIDs') or ():
+                if ref_for in self.for_dest_dirs:
+                    return self.for_dest_dirs[ref_for]
+        elif modality == 'RTPLAN':
+            for ref_ss in first_meta.get('ReferencedStructureSetUIDs') or ():
+                if ref_ss in self.sop_dest_dirs:
+                    return self.sop_dest_dirs[ref_ss]
+        elif modality == 'RTDOSE':
+            for ref_plan in first_meta.get('ReferencedRTPlanUIDs') or ():
+                if ref_plan in self.sop_dest_dirs:
+                    return self.sop_dest_dirs[ref_plan]
+            for ref_ss in first_meta.get('ReferencedStructureSetUIDs') or ():
+                if ref_ss in self.sop_dest_dirs:
+                    return self.sop_dest_dirs[ref_ss]
+
+        for_uid = first_meta.get('FrameOfReferenceUID')
+        if for_uid and for_uid in self.for_dest_dirs:
+            return self.for_dest_dirs[for_uid]
+        if orig_study_uid in self.study_dest_dirs:
+            return self.study_dest_dirs[orig_study_uid]
+        return self.output_dir / patient_folder
+
     def _prepare_tasks_for_segment(
         self,
         pat_name: str,
@@ -988,6 +1235,7 @@ class DicomProcessor:
         first_file_path, first_raw = items[0]
         first_meta = _extract_header_meta(first_raw)
         modality = first_meta['Modality']
+        is_rt = modality in RT_MODALITIES
         series_desc = make_safe_filename(first_meta['SeriesDescription'])
 
         if segment_idx > 0:
@@ -997,8 +1245,8 @@ class DicomProcessor:
         series_num = first_meta['SeriesNumber']
         series_num_str = make_safe_filename(str(series_num)).strip() if series_num is not None else ""
 
-        # Проверка на исключение служебных серий до создания папок
-        if self.config.exclude_reports:
+        # Проверка на исключение служебных серий до создания папок (RTSTRUCT/RTPLAN/RTDOSE не исключаем)
+        if not is_rt and self.config.exclude_reports:
             series_desc_lower = series_desc.lower()
             exclude_keywords = {
                 'topogram', 'scout', 'patient protocol', 'dose report', 
@@ -1015,7 +1263,7 @@ class DicomProcessor:
                 return
 
         # Исключение локалайзеров
-        if self.config.exclude_localizers:
+        if not is_rt and self.config.exclude_localizers:
             is_localizer = False
             series_desc_lower = series_desc.lower()
             if 'localizer' in series_desc_lower or 'scout' in series_desc_lower or 'topogram' in series_desc_lower:
@@ -1044,7 +1292,10 @@ class DicomProcessor:
         else:
             series_folder = f"{modality}_{series_desc}"
 
-        sop_class = SOP_CLASS_MAPPING.get(modality, DEFAULT_SOP_CLASS)
+        if is_rt:
+            sop_class = first_meta.get('SOPClassUID') or RT_SOP_CLASS_FALLBACKS.get(modality, DEFAULT_SOP_CLASS)
+        else:
+            sop_class = SOP_CLASS_MAPPING.get(modality, DEFAULT_SOP_CLASS)
 
         orig_study_uid = study_uid
         orig_series_uid = series_uid
@@ -1054,31 +1305,42 @@ class DicomProcessor:
             study_uid_mapped = self.study_uid_map.setdefault(orig_study_uid, generate_uid())
             if segment_idx > 0:
                 series_uid_mapped = generate_uid()
-                for_uid_mapped = generate_uid()
+                for_uid_mapped = self.for_uid_map.setdefault(orig_for_uid, generate_uid()) if orig_for_uid else generate_uid()
             else:
                 series_uid_mapped = self.series_uid_map.setdefault(orig_series_uid, generate_uid())
                 if orig_for_uid:
                     for_uid_mapped = self.for_uid_map.setdefault(orig_for_uid, generate_uid())
                 else:
                     for_uid_mapped = generate_uid()
+            for ref_for in first_meta.get('ReferencedFrameOfReferenceUIDs') or ():
+                self.for_uid_map.setdefault(ref_for, generate_uid())
         else:
             study_uid_mapped = orig_study_uid
             if segment_idx > 0:
                 series_uid_mapped = generate_uid()
-                for_uid_mapped = generate_uid()
+                for_uid_mapped = orig_for_uid or generate_uid()
             else:
                 series_uid_mapped = orig_series_uid
                 for_uid_mapped = orig_for_uid or generate_uid()
 
-        # Assign a unique output directory per mapped series to prevent folder collisions
-        claim_key = f"{series_uid_mapped}_{segment_idx}"
-        dest_dir = self.output_dir / patient_folder / series_folder
-        suffix_idx = 2
-        while dest_dir in self.assigned_dest_dirs and self.assigned_dest_dirs[dest_dir] != claim_key:
-            dest_dir = self.output_dir / patient_folder / f"{series_folder}_{suffix_idx}"
-            suffix_idx += 1
-        self.assigned_dest_dirs[dest_dir] = claim_key
-        series_folder = dest_dir.name
+        if is_rt:
+            dest_dir = self._resolve_rt_dest_dir(modality, first_meta, orig_study_uid, patient_folder)
+            series_folder = dest_dir.name
+        else:
+            # Assign a unique output directory per mapped series to prevent folder collisions
+            claim_key = f"{series_uid_mapped}_{segment_idx}"
+            dest_dir = self.output_dir / patient_folder / series_folder
+            suffix_idx = 2
+            while dest_dir in self.assigned_dest_dirs and self.assigned_dest_dirs[dest_dir] != claim_key:
+                dest_dir = self.output_dir / patient_folder / f"{series_folder}_{suffix_idx}"
+                suffix_idx += 1
+            self.assigned_dest_dirs[dest_dir] = claim_key
+            series_folder = dest_dir.name
+
+            self.series_dest_dirs.setdefault(orig_series_uid, dest_dir)
+            if orig_for_uid:
+                self.for_dest_dirs.setdefault(orig_for_uid, dest_dir)
+            self.study_dest_dirs.setdefault(orig_study_uid, dest_dir)
 
         used_names = self.dest_dir_used_names.setdefault(dest_dir, set())
 
@@ -1099,6 +1361,7 @@ class DicomProcessor:
             return (has_inst, inst if inst is not None else 0, sl if sl is not None else 0.0, fp.name)
 
         normalized_items = sorted(normalized_items, key=_item_sort_key)
+        mod_prefix = make_safe_filename(modality) or 'IMG'
 
         for file_path, hdr_meta in normalized_items:
             if series_uid_mapped not in self.series_counters:
@@ -1111,23 +1374,40 @@ class DicomProcessor:
                 current_instance = self.series_counters[series_uid_mapped]
 
             n_frames = hdr_meta.get('NumberOfFrames') or 1
-            is_mf_task = self.config.split_multiframe and n_frames > 1
+            is_mf_task = (not is_rt) and self.config.split_multiframe and n_frames > 1
 
+            orig_sop_uid = hdr_meta.get('SOPInstanceUID')
             if is_mf_task:
+                sop_uid_mapped = None
+            elif self.config.new_uids:
+                sop_uid_mapped = generate_uid()
+            else:
+                sop_uid_mapped = orig_sop_uid or generate_uid()
+
+            if orig_sop_uid and sop_uid_mapped:
+                self.sop_uid_map[orig_sop_uid] = sop_uid_mapped
+                self.sop_class_map[orig_sop_uid] = sop_class
+                if is_rt:
+                    self.sop_dest_dirs[orig_sop_uid] = dest_dir
+
+            if is_rt:
+                output_filename = _build_rt_output_filename(modality, hdr_meta, current_instance, used_names)
+                mf_file_suffix = ""
+            elif is_mf_task:
                 mf_idx = self.dest_dir_mf_counts.get(dest_dir, 0)
                 self.dest_dir_mf_counts[dest_dir] = mf_idx + 1
-                if mf_idx == 0 and not any(f"slice_{i + 1:04d}.dcm" in used_names for i in range(n_frames)):
+                if mf_idx == 0 and not any(f"{mod_prefix}_{i + 1:04d}.dcm" in used_names for i in range(n_frames)):
                     mf_file_suffix = ""
                 else:
                     cand_num = max(2, mf_idx + 1)
-                    while any(f"slice_{i + 1:04d}_mf{cand_num}.dcm" in used_names for i in range(n_frames)):
+                    while any(f"{mod_prefix}_{i + 1:04d}_mf{cand_num}.dcm" in used_names for i in range(n_frames)):
                         cand_num += 1
                     mf_file_suffix = f"_mf{cand_num}"
                 for i in range(n_frames):
-                    used_names.add(f"slice_{i + 1:04d}{mf_file_suffix}.dcm")
+                    used_names.add(f"{mod_prefix}_{i + 1:04d}{mf_file_suffix}.dcm")
                 output_filename = None
             else:
-                base_name = f"slice_{current_instance:04d}"
+                base_name = f"{mod_prefix}_{current_instance:04d}"
                 candidate_name = f"{base_name}.dcm"
                 dup_idx = 2
                 while candidate_name in used_names:
@@ -1145,6 +1425,7 @@ class DicomProcessor:
                 'study_uid_mapped': study_uid_mapped,
                 'series_uid_mapped': series_uid_mapped,
                 'for_uid_mapped': for_uid_mapped,
+                'sop_uid_mapped': sop_uid_mapped,
                 'sop_class': sop_class,
                 'config': self.config,
                 'instance_number': current_instance,
@@ -1164,10 +1445,10 @@ class DicomProcessor:
         """
         all_files: List[Path] = []
         if self.input_dir.exists():
-            for file_path in self.input_dir.rglob("*"):
-                if file_path.is_file():
-                    if file_path.suffix.lower() == '.dcm' or '.' not in file_path.name:
-                        all_files.append(file_path)
+            all_files = [
+                file_path for file_path in self.input_dir.rglob("*")
+                if _is_dicom_candidate_file(file_path)
+            ]
 
         total_files = len(all_files)
         if total_files > 0:
@@ -1243,9 +1524,12 @@ class DicomProcessor:
                         'topogram', 'scout', 'patient protocol', 'dose report', 
                         'protocol', 'report', 'screenshot'
                     }
-                    is_ignored = any(kw in series_desc_lower for kw in exclude_keywords) or modality in ('SR', 'PR')
+                    is_ignored = (
+                        modality not in RT_MODALITIES
+                        and (any(kw in series_desc_lower for kw in exclude_keywords) or modality in ('SR', 'PR'))
+                    )
 
-                    if is_ignored or not self.config.split_series or len(orientation_groups) <= 1:
+                    if is_ignored or modality in RT_MODALITIES or not self.config.split_series or len(orientation_groups) <= 1:
                         series_label = f"Series {series_num}: {modality} - {series_desc}"
                         final_series[(series_label, s_uid, 0)] = [x[0] for x in files_info]
                     else:

@@ -479,6 +479,154 @@ def extract_multiframe_frames(src_ds: Dataset) -> Tuple[List[MultiframeFrameMeta
     return frames, warnings
 
 
+def _apply_basic_default_tags(target_ds: Dataset, fallback_ds: Optional[Dataset] = None) -> None:
+    """Populate missing patient and study baseline attributes expected by TPS importers."""
+    ref = fallback_ds if fallback_ds is not None else target_ds
+    defaults = (
+        ("AccessionNumber", "000000"),
+        ("StudyID", "1"),
+        ("ReferringPhysicianName", "UNKNOWN"),
+        ("Manufacturer", getattr(ref, "Manufacturer", None) or "UNKNOWN"),
+        ("PatientID", "UNKNOWN"),
+        ("PatientName", "UNKNOWN"),
+    )
+    for attr, default_val in defaults:
+        if not getattr(target_ds, attr, None):
+            setattr(target_ds, attr, default_val)
+    if not hasattr(target_ds, "PatientBirthDate"):
+        target_ds.PatientBirthDate = getattr(ref, "PatientBirthDate", "")
+    if not getattr(target_ds, "PatientSex", None):
+        target_ds.PatientSex = getattr(ref, "PatientSex", None) or "O"
+
+
+def _strip_private_tags_recursive(dataset: Dataset) -> None:
+    """Remove private tags from ``dataset`` and nested sequence items."""
+    for tag in list(dataset.keys()):
+        if tag.is_private:
+            del dataset[tag]
+            continue
+        elem = dataset[tag]
+        if elem.VR == "SQ" and elem.value:
+            for item in elem.value:
+                if isinstance(item, Dataset):
+                    _strip_private_tags_recursive(item)
+
+
+def _remap_seq_sop_uids(
+    dataset: Dataset,
+    seq_attr: str,
+    uid_map: Dict[str, str],
+    sop_class_map: Optional[Dict[str, str]] = None,
+) -> None:
+    """Remap ReferencedSOPInstanceUID (and optionally ReferencedSOPClassUID) inside a sequence."""
+    seq = getattr(dataset, seq_attr, None)
+    if not seq:
+        return
+    for item in seq:
+        orig_uid = getattr(item, "ReferencedSOPInstanceUID", None)
+        if orig_uid:
+            uid_str = str(orig_uid)
+            if uid_str in uid_map:
+                item.ReferencedSOPInstanceUID = uid_map[uid_str]
+            if sop_class_map and uid_str in sop_class_map and hasattr(item, "ReferencedSOPClassUID"):
+                item.ReferencedSOPClassUID = sop_class_map[uid_str]
+
+
+def _remap_rt_uid_references(
+    dataset: Dataset,
+    study_uid_map: Dict[str, str],
+    series_uid_map: Dict[str, str],
+    for_uid_map: Dict[str, str],
+    sop_uid_map: Dict[str, str],
+    sop_class_map: Optional[Dict[str, str]] = None,
+) -> None:
+    """Update cross-object DICOM UID references inside RTSTRUCT, RTPLAN, and RTDOSE datasets."""
+    ref_for_seq = getattr(dataset, "ReferencedFrameOfReferenceSequence", None)
+    if ref_for_seq:
+        for ref_for in ref_for_seq:
+            orig_for = getattr(ref_for, "FrameOfReferenceUID", None)
+            if orig_for and str(orig_for) in for_uid_map:
+                ref_for.FrameOfReferenceUID = for_uid_map[str(orig_for)]
+
+            rt_ref_studies = getattr(ref_for, "RTReferencedStudySequence", None)
+            if not rt_ref_studies:
+                continue
+            for rt_study in rt_ref_studies:
+                orig_study_ref = getattr(rt_study, "ReferencedSOPInstanceUID", None)
+                if orig_study_ref and str(orig_study_ref) in study_uid_map:
+                    rt_study.ReferencedSOPInstanceUID = study_uid_map[str(orig_study_ref)]
+
+                rt_ref_series = getattr(rt_study, "RTReferencedSeriesSequence", None)
+                if not rt_ref_series:
+                    continue
+                for rt_ser in rt_ref_series:
+                    orig_ser = getattr(rt_ser, "SeriesInstanceUID", None)
+                    if orig_ser and str(orig_ser) in series_uid_map:
+                        rt_ser.SeriesInstanceUID = series_uid_map[str(orig_ser)]
+                    _remap_seq_sop_uids(rt_ser, "ContourImageSequence", sop_uid_map, sop_class_map)
+
+    ref_series_seq = getattr(dataset, "ReferencedSeriesSequence", None)
+    if ref_series_seq:
+        for ref_ser in ref_series_seq:
+            orig_ser = getattr(ref_ser, "SeriesInstanceUID", None)
+            if orig_ser and str(orig_ser) in series_uid_map:
+                ref_ser.SeriesInstanceUID = series_uid_map[str(orig_ser)]
+            _remap_seq_sop_uids(ref_ser, "ReferencedImageSequence", sop_uid_map, sop_class_map)
+
+    _remap_seq_sop_uids(dataset, "ReferencedStudySequence", study_uid_map)
+    _remap_seq_sop_uids(dataset, "ReferencedStructureSetSequence", sop_uid_map, sop_class_map)
+    _remap_seq_sop_uids(dataset, "ReferencedRTPlanSequence", sop_uid_map, sop_class_map)
+    _remap_seq_sop_uids(dataset, "ReferencedImageSequence", sop_uid_map, sop_class_map)
+    _remap_seq_sop_uids(dataset, "ReferencedDoseSequence", sop_uid_map, sop_class_map)
+
+
+def clean_and_remap_rt_dataset(
+    src_ds: Dataset,
+    study_uid: str,
+    series_uid: str,
+    sop_instance_uid: str,
+    config: ProcessingConfig,
+    study_uid_map: Optional[Dict[str, str]] = None,
+    series_uid_map: Optional[Dict[str, str]] = None,
+    for_uid_map: Optional[Dict[str, str]] = None,
+    sop_uid_map: Optional[Dict[str, str]] = None,
+    sop_class_map: Optional[Dict[str, str]] = None,
+    fallback_sop_class: Optional[str] = None,
+) -> Dataset:
+    """Clean and remap UIDs for RTSTRUCT, RTPLAN, and RTDOSE without altering RT geometry/dose grids."""
+    if config.clean_tags:
+        _strip_private_tags_recursive(src_ds)
+        _sanitize_body_part_examined(src_ds)
+
+    orig_charset = getattr(src_ds, "SpecificCharacterSet", None)
+    src_ds.SpecificCharacterSet = orig_charset if orig_charset else "ISO_IR 100"
+
+    if not getattr(src_ds, "SOPClassUID", None) and fallback_sop_class:
+        src_ds.SOPClassUID = fallback_sop_class
+    src_ds.SOPInstanceUID = sop_instance_uid
+    src_ds.StudyInstanceUID = study_uid
+    src_ds.SeriesInstanceUID = series_uid
+
+    for_map = for_uid_map or {}
+    orig_for = getattr(src_ds, "FrameOfReferenceUID", None)
+    if orig_for and str(orig_for) in for_map:
+        src_ds.FrameOfReferenceUID = for_map[str(orig_for)]
+
+    _remap_rt_uid_references(
+        src_ds,
+        study_uid_map=study_uid_map or {},
+        series_uid_map=series_uid_map or {},
+        for_uid_map=for_map,
+        sop_uid_map=sop_uid_map or {},
+        sop_class_map=sop_class_map,
+    )
+
+    if config.default_tags:
+        _apply_basic_default_tags(src_ds)
+
+    return src_ds
+
+
 def clean_and_build_dataset(
     src_ds: Dataset,
     pixel_data: np.ndarray,
@@ -489,6 +637,7 @@ def clean_and_build_dataset(
     for_uid: str,
     config: ProcessingConfig,
     frame_type: Optional[Sequence[str]] = None,
+    sop_instance_uid: Optional[str] = None,
 ) -> Dataset:
     """Создает оптимизированный Dataset на основе исходного.
 
@@ -525,7 +674,7 @@ def clean_and_build_dataset(
     orig_charset = getattr(src_ds, 'SpecificCharacterSet', None)
     new_ds.SpecificCharacterSet = orig_charset if orig_charset else 'ISO_IR 100'
     new_ds.SOPClassUID = sop_class
-    new_ds.SOPInstanceUID = generate_uid()
+    new_ds.SOPInstanceUID = sop_instance_uid or generate_uid()
     new_ds.StudyInstanceUID = study_uid
     new_ds.SeriesInstanceUID = series_uid
     new_ds.InstanceNumber = int(instance_number)
@@ -554,22 +703,7 @@ def clean_and_build_dataset(
 
     # Обязательные теги по умолчанию (если включено)
     if config.default_tags:
-        if not hasattr(new_ds, 'AccessionNumber') or not new_ds.AccessionNumber:
-            new_ds.AccessionNumber = "000000"
-        if not hasattr(new_ds, 'StudyID') or not new_ds.StudyID:
-            new_ds.StudyID = "1"
-        if not hasattr(new_ds, 'ReferringPhysicianName') or not new_ds.ReferringPhysicianName:
-            new_ds.ReferringPhysicianName = "UNKNOWN"
-        if not hasattr(new_ds, 'Manufacturer') or not new_ds.Manufacturer:
-            new_ds.Manufacturer = getattr(src_ds, 'Manufacturer', 'UNKNOWN')
-        if not hasattr(new_ds, 'PatientID') or not new_ds.PatientID:
-            new_ds.PatientID = "UNKNOWN"
-        if not hasattr(new_ds, 'PatientName') or not new_ds.PatientName:
-            new_ds.PatientName = "UNKNOWN"
-        if not hasattr(new_ds, 'PatientBirthDate'):
-            new_ds.PatientBirthDate = getattr(src_ds, 'PatientBirthDate', '')
-        if not hasattr(new_ds, 'PatientSex'):
-            new_ds.PatientSex = getattr(src_ds, 'PatientSex', 'O')
+        _apply_basic_default_tags(new_ds, fallback_ds=src_ds)
 
         # Специальные Type 1 теги для модальности MR (для совместимости с TPS)
         if getattr(src_ds, 'Modality', None) == 'MR':
@@ -616,7 +750,8 @@ def clean_and_build_dataset_inplace(
     series_uid: str,
     sop_class: str,
     for_uid: str,
-    config: ProcessingConfig
+    config: ProcessingConfig,
+    sop_instance_uid: Optional[str] = None,
 ) -> Dataset:
     """Модифицирует исходный Dataset на месте (in-place) для ускорения обработки.
 
@@ -642,7 +777,7 @@ def clean_and_build_dataset_inplace(
     orig_charset = getattr(src_ds, 'SpecificCharacterSet', None)
     src_ds.SpecificCharacterSet = orig_charset if orig_charset else 'ISO_IR 100'
     src_ds.SOPClassUID = sop_class
-    src_ds.SOPInstanceUID = generate_uid()
+    src_ds.SOPInstanceUID = sop_instance_uid or generate_uid()
     src_ds.StudyInstanceUID = study_uid
     src_ds.SeriesInstanceUID = series_uid
     src_ds.InstanceNumber = int(instance_number)
@@ -663,22 +798,7 @@ def clean_and_build_dataset_inplace(
 
     # Обязательные теги по умолчанию (если включено)
     if config.default_tags:
-        if not hasattr(src_ds, 'AccessionNumber') or not src_ds.AccessionNumber:
-            src_ds.AccessionNumber = "000000"
-        if not hasattr(src_ds, 'StudyID') or not src_ds.StudyID:
-            src_ds.StudyID = "1"
-        if not hasattr(src_ds, 'ReferringPhysicianName') or not src_ds.ReferringPhysicianName:
-            src_ds.ReferringPhysicianName = "UNKNOWN"
-        if not hasattr(src_ds, 'Manufacturer') or not src_ds.Manufacturer:
-            src_ds.Manufacturer = 'UNKNOWN'
-        if not hasattr(src_ds, 'PatientID') or not src_ds.PatientID:
-            src_ds.PatientID = "UNKNOWN"
-        if not hasattr(src_ds, 'PatientName') or not src_ds.PatientName:
-            src_ds.PatientName = "UNKNOWN"
-        if not hasattr(src_ds, 'PatientBirthDate'):
-            src_ds.PatientBirthDate = ''
-        if not hasattr(src_ds, 'PatientSex') or not src_ds.PatientSex:
-            src_ds.PatientSex = 'O'
+        _apply_basic_default_tags(src_ds)
 
         modality = getattr(src_ds, 'Modality', None)
         if modality == 'MR':
