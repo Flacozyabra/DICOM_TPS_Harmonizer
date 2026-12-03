@@ -31,11 +31,11 @@
 
 ### Основные возможности
 * **Умное разделение мультифреймов:** Преобразует Enhanced DICOM (CT/MR/RT) в классические single-frame срезы с разбиением на подсерии по геометрии, `StackID`, `EchoNumbers`, `TemporalPositionIndex`, b-value и `FrameType`, восстановлением пропущенных `ImagePositionPatient` и очисткой остаточных Enhanced-тегов контейнера.
-* **Совместимость с TPS:** Очищает приватные теги, генерирует новые UID, нормализует кодировку текста (`ISO_IR 100` / автоматический переход на UTF-8 для кириллицы), обнуляет углы стола CT для Monaco и проводит пост-проверку целостности пикселей и дубликатов позиций срезов.
+* **Совместимость с TPS:** Очищает приватные теги, нормализует или удаляет невалидный `BodyPartExamined` `(0018,0015)`, генерирует новые UID, сохраняет и перелинковывает `RTSTRUCT`/`RTPLAN`/`RTDOSE` с привязанной серией, нормализует кодировку текста (`ISO_IR 100` / автоматический переход на UTF-8 для кириллицы), обнуляет углы стола CT для Monaco и проводит пост-проверку целостности пикселей и дубликатов позиций срезов.
 * **Автоматическое исправление (Siemens EOF Fix):** На лету восстанавливает повреждённые и усечённые файлы (включая проверку полноты несжатых `PixelData`).
 * **Высокая скорость обработки:** Многопоточное сканирование с кешированием заголовков, адаптивные батчи и пофазный прогресс-бар в реальном времени.
-* **Удобная структура папок:** Группирует результаты с защитой от коллизий имён:  
-  `Dicom_output / <Имя_Пациента>_<ID_Пациента> / <Модальность_НомерСерии_Описание> / slice_XXXX.dcm`
+* **Удобная структура папок:** Группирует результаты с защитой от коллизий имён и сохраняет RT-файлы (`STR_*.dcm`, `RTP_*.dcm`, `RTD_*.dcm`) рядом со срезами серии:  
+  `Dicom_output / <Имя_Пациента>_<ID_Пациента> / <Модальность_НомерСерии_Описание> / <МОДАЛЬНОСТЬ>_XXXX.dcm`
 * **Интерактивный DICOM вьюер:** Встроенный инструмент просмотра серий с поддержкой масштабирования (Zoom), перемещения (Pan), измерительной линейки и адаптивной настройки окна HU (включая МРТ).
 
 ### Редакции готовых сборок (EXE)
@@ -56,11 +56,11 @@
 
 ### Key Features
 * **Smart Multi-frame Splitting:** Converts Enhanced DICOM (CT/MR/RT) datasets into classic single-frame slices, splitting subseries by orientation, `StackID`, `EchoNumbers`, `TemporalPositionIndex`, b-value, and `FrameType`, reconstructing missing `ImagePositionPatient`, and stripping residual Enhanced container tags.
-* **TPS Compatibility:** Filters incompatible private tags, generates clean UIDs, normalizes character sets (`ISO_IR 100` / auto UTF-8 for Cyrillic), resets CT couch angles for Monaco, and runs post-verification for pixel integrity and duplicate slice positions.
+* **TPS Compatibility:** Filters incompatible private tags, sanitizes `BodyPartExamined` `(0018,0015)`, generates clean UIDs, preserves and relinks `RTSTRUCT`/`RTPLAN`/`RTDOSE` to the referenced series, normalizes character sets (`ISO_IR 100` / auto UTF-8 for Cyrillic), resets CT couch angles for Monaco, and runs post-verification for pixel integrity and duplicate slice positions.
 * **On-the-fly Recovery (Siemens EOF Fix):** Automatically repairs truncated DICOM files and verifies uncompressed `PixelData` byte completeness.
 * **Fast Processing Pipeline:** Multithreaded scanning with reusable header cache, adaptive batch sizing, and smooth phase-based progress reporting.
-* **Collision-Safe Directory Hierarchy:** Outputs structured patient datasets:  
-  `Dicom_output / <PatientName>_<PatientID> / <Modality_SeriesNumber_Description> / slice_XXXX.dcm`
+* **Collision-Safe Directory Hierarchy:** Outputs structured patient datasets and keeps RT files (`STR_*.dcm`, `RTP_*.dcm`, `RTD_*.dcm`) alongside the referenced image slices:  
+  `Dicom_output / <PatientName>_<PatientID> / <Modality_SeriesNumber_Description> / <MODALITY>_XXXX.dcm`
 * **Interactive DICOM Viewer:** Integrated series visualization featuring Zoom, Pan, measurement ruler, and adaptive HU/intensity Level/Width sliders.
 
 ### Executable (EXE) Editions
